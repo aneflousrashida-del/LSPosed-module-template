@@ -17,7 +17,7 @@
 
 // ---------------- Settings (can also be overridden with -D flags) ----------------
 #ifndef SPEED
-#define SPEED 5000.0        // time multiplier (1.0 = normal, i.e. off). Try 1.5 / 2.0 / 3.0
+#define SPEED 50000.0        // time multiplier (1.0 = normal, i.e. off). Try 1.5 / 2.0 / 3.0
 #endif
 
 // Build with -DSPEEDHACK_DEBUG=1 (and link -llog) to get one logcat line per hook:
