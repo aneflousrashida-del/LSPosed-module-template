@@ -1,4 +1,4 @@
-// speedhack (constant time multiplier, wait functions included) + periodic hitch, for YOUR OWN game.
+// speedhack (constant time multiplier, wait functions included), for YOUR OWN game.
 // No network code, no logging.
 // Link: shadowhook, pthread, m
 #define _GNU_SOURCE
@@ -17,19 +17,21 @@
 
 // ---------------- Settings (can also be overridden with -D flags) ----------------
 #ifndef SPEED
-#define SPEED 100.0        // time multiplier (1.0 = normal, i.e. off). Try 1.5 / 2.0 / 3.0
+#define SPEED 200.0        // time multiplier (1.0 = normal, i.e. off). Try 1.5 / 2.0 / 3.0
 #endif
-// Periodic hitch: HITCH_AFTER_SEC after the first clock read, and then every HITCH_EVERY_SEC of
-// REAL time, every clock jumps forward by HITCH_MS at once (one single frame reports that much
-// delta time), then time resumes normally. HITCH_MS 0 = off. HITCH_EVERY_SEC 0 = one-shot only.
-#ifndef HITCH_AFTER_SEC
-#define HITCH_AFTER_SEC 0
-#endif
-#ifndef HITCH_EVERY_SEC
-#define HITCH_EVERY_SEC 0
-#endif
-#ifndef HITCH_MS
-#define HITCH_MS        0
+
+// Build with -DSPEEDHACK_DEBUG=1 (and link -llog) to get one logcat line per hook:
+//   adb logcat -s speedhack      -> "clock_gettime: ok" / "xyz: FAILED"
+// A FAILED hook means that ONE function runs at normal speed (1x); nothing else is affected.
+// Off by default: no logging at all in a normal build.
+#ifdef SPEEDHACK_DEBUG
+#include <android/log.h>
+#define HOOK(sym, fn, orig) do { \
+    void *st_ = shadowhook_hook_sym_name("libc.so", sym, (void *)fn, (void **)&orig); \
+    __android_log_print(ANDROID_LOG_INFO, "speedhack", "%s: %s", sym, st_ ? "ok" : "FAILED"); \
+} while (0)
+#else
+#define HOOK(sym, fn, orig) ((void)shadowhook_hook_sym_name("libc.so", sym, (void *)fn, (void **)&orig))
 #endif
 
 typedef int (*CLOCK_GETTIME)(clockid_t, struct timespec *);
@@ -41,6 +43,11 @@ typedef unsigned int (*SLEEP)(unsigned int);
 typedef int (*PTHREAD_COND_TIMEDWAIT)(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
 typedef int (*PTHREAD_COND_CLOCKWAIT)(pthread_cond_t *, pthread_mutex_t *, clockid_t, const struct timespec *);
 typedef int (*SEM_TIMEDWAIT)(sem_t *, const struct timespec *);
+typedef int (*SEM_CLOCKWAIT)(sem_t *, clockid_t, const struct timespec *);          // API 30+
+typedef int (*PTHREAD_MUTEX_TIMEDLOCK)(pthread_mutex_t *, const struct timespec *);
+typedef int (*PTHREAD_MUTEX_CLOCKLOCK)(pthread_mutex_t *, clockid_t, const struct timespec *); // API 30+
+typedef int (*PTHREAD_RWLOCK_TIMEDRDLOCK)(pthread_rwlock_t *, const struct timespec *);
+typedef int (*PTHREAD_RWLOCK_TIMEDWRLOCK)(pthread_rwlock_t *, const struct timespec *);
 typedef int (*SELECT)(int, fd_set *, fd_set *, fd_set *, struct timeval *);
 typedef int (*POLL)(struct pollfd *, nfds_t, int);
 typedef int (*PPOLL)(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *);
@@ -56,6 +63,11 @@ static SLEEP real_sleep;
 static PTHREAD_COND_TIMEDWAIT real_pthread_cond_timedwait;
 static PTHREAD_COND_CLOCKWAIT real_pthread_cond_clockwait; // API 30+ only: stays NULL if absent
 static SEM_TIMEDWAIT real_sem_timedwait;
+static SEM_CLOCKWAIT real_sem_clockwait;                  // stays NULL if absent (API < 30)
+static PTHREAD_MUTEX_TIMEDLOCK real_pthread_mutex_timedlock;
+static PTHREAD_MUTEX_CLOCKLOCK real_pthread_mutex_clocklock; // stays NULL if absent (API < 30)
+static PTHREAD_RWLOCK_TIMEDRDLOCK real_pthread_rwlock_timedrdlock;
+static PTHREAD_RWLOCK_TIMEDWRLOCK real_pthread_rwlock_timedwrlock;
 static SELECT real_select;
 static POLL real_poll;
 static PPOLL real_ppoll;
@@ -76,20 +88,12 @@ static Clk clk[C_N] = {
 static const double g_speed = SPEED;
 static atomic_int g_tinit = 0;
 static pthread_mutex_t g_tlock = PTHREAD_MUTEX_INITIALIZER; // used for init only
-static int64_t g_hitch_first = 0; // real CLOCK_MONOTONIC ns of the first hitch (set at init)
-#define HITCH_NS ((int64_t)HITCH_MS * 1000000LL)
-#define EVERY_NS ((int64_t)HITCH_EVERY_SEC * 1000000000LL)
 
 static int64_t ts_ns(const struct timespec *t) { return (int64_t)t->tv_sec * 1000000000LL + t->tv_nsec; }
 static void ns_ts(int64_t ns, struct timespec *t) {
     if (ns < 0) ns = 0;
     t->tv_sec = ns / 1000000000LL;
     t->tv_nsec = ns % 1000000000LL;
-}
-static int64_t mono_now(void) {
-    struct timespec t;
-    real_clock_gettime(CLOCK_MONOTONIC, &t);
-    return ts_ns(&t);
 }
 
 static int ensure_init(void) { // returns 0 if the real clock isn't available yet
@@ -102,35 +106,14 @@ static int ensure_init(void) { // returns 0 if the real clock isn't available ye
             if (real_clock_gettime(clk[i].id, &t) == 0)
                 clk[i].real0 = clk[i].fake0 = ts_ns(&t);
         }
-        g_hitch_first = mono_now() + (int64_t)HITCH_AFTER_SEC * 1000000000LL;
         atomic_store_explicit(&g_tinit, 1, memory_order_release);
     }
     pthread_mutex_unlock(&g_tlock);
     return 1;
 }
 
-// Total hitch time accumulated at real monotonic instant `mono`. It is a pure function of real
-// time, so every thread and every clock sees the same jump at the same moment, and it can never
-// go backwards (no locks, no shared state to race on).
-static int64_t hitch_ns(int64_t mono) {
-#if HITCH_MS > 0
-    if (mono < g_hitch_first) return 0;
-#if HITCH_EVERY_SEC > 0
-    return (1 + (mono - g_hitch_first) / EVERY_NS) * HITCH_NS;
-#else
-    return HITCH_NS;
-#endif
-#else
-    (void)mono;
-    return 0;
-#endif
-}
-
 static int64_t fake_ns(int i, int64_t real_ns) { // init must be done
-    // Hitch schedule lives on real CLOCK_MONOTONIC (real_ns may belong to another clock, e.g.
-    // REALTIME, which has a different epoch).
-    int64_t mono = (clk[i].id == CLOCK_MONOTONIC) ? real_ns : mono_now();
-    return clk[i].fake0 + (int64_t)((double)(real_ns - clk[i].real0) * g_speed) + hitch_ns(mono);
+    return clk[i].fake0 + (int64_t)((double)(real_ns - clk[i].real0) * g_speed);
 }
 
 static int clk_index(clockid_t id) {
@@ -179,11 +162,10 @@ time_t new_time(time_t *t) { // time(NULL) users get the sped-up wall clock too
 // ---------------- Wait functions (so sleeps speed up together with the clocks) ----------------
 // Relative durations are divided by SPEED. Absolute deadlines (already expressed in fake time
 // by the caller, since it got them from our sped-up clock_gettime) are converted back to the
-// real clock before being handed to the kernel: real = real0 + (fake_deadline - fake0 - hitch) / SPEED.
+// real clock before being handed to the kernel: real = real0 + (fake_deadline - fake0) / SPEED.
 static int abs_to_real(int ci, const struct timespec *abs_fake, struct timespec *out) {
     if (ci < 0 || !ensure_init()) return 0;
-    int64_t h = hitch_ns(mono_now());
-    ns_ts(clk[ci].real0 + (int64_t)((double)(ts_ns(abs_fake) - clk[ci].fake0 - h) / g_speed), out);
+    ns_ts(clk[ci].real0 + (int64_t)((double)(ts_ns(abs_fake) - clk[ci].fake0) / g_speed), out);
     return 1;
 }
 
@@ -279,6 +261,47 @@ int new_sem_timedwait(sem_t *sem, const struct timespec *abstime) {
     return real_sem_timedwait(sem, &real_abs);
 }
 
+int new_sem_clockwait(sem_t *sem, clockid_t id, const struct timespec *abstime) {
+    if (!real_sem_clockwait) return -1;
+    struct timespec real_abs;
+    if (g_wait_busy || !abstime || !abs_to_real(clk_index(id), abstime, &real_abs))
+        return real_sem_clockwait(sem, id, abstime);
+    return real_sem_clockwait(sem, id, &real_abs);
+}
+
+// Timed lock functions take an absolute CLOCK_REALTIME deadline (unless a clock is given).
+int new_pthread_mutex_timedlock(pthread_mutex_t *m, const struct timespec *abstime) {
+    if (!real_pthread_mutex_timedlock) return -1;
+    struct timespec real_abs;
+    if (g_wait_busy || !abstime || !abs_to_real(C_REAL, abstime, &real_abs))
+        return real_pthread_mutex_timedlock(m, abstime);
+    return real_pthread_mutex_timedlock(m, &real_abs);
+}
+
+int new_pthread_mutex_clocklock(pthread_mutex_t *m, clockid_t id, const struct timespec *abstime) {
+    if (!real_pthread_mutex_clocklock) return -1;
+    struct timespec real_abs;
+    if (g_wait_busy || !abstime || !abs_to_real(clk_index(id), abstime, &real_abs))
+        return real_pthread_mutex_clocklock(m, id, abstime);
+    return real_pthread_mutex_clocklock(m, id, &real_abs);
+}
+
+int new_pthread_rwlock_timedrdlock(pthread_rwlock_t *l, const struct timespec *abstime) {
+    if (!real_pthread_rwlock_timedrdlock) return -1;
+    struct timespec real_abs;
+    if (g_wait_busy || !abstime || !abs_to_real(C_REAL, abstime, &real_abs))
+        return real_pthread_rwlock_timedrdlock(l, abstime);
+    return real_pthread_rwlock_timedrdlock(l, &real_abs);
+}
+
+int new_pthread_rwlock_timedwrlock(pthread_rwlock_t *l, const struct timespec *abstime) {
+    if (!real_pthread_rwlock_timedwrlock) return -1;
+    struct timespec real_abs;
+    if (g_wait_busy || !abstime || !abs_to_real(C_REAL, abstime, &real_abs))
+        return real_pthread_rwlock_timedwrlock(l, abstime);
+    return real_pthread_rwlock_timedwrlock(l, &real_abs);
+}
+
 int new_select(int nfds, fd_set *r_, fd_set *w_, fd_set *e_, struct timeval *timeout) {
     if (!real_select) return -1;
     if (g_wait_busy || !timeout) return real_select(nfds, r_, w_, e_, timeout);
@@ -319,23 +342,29 @@ int new_epoll_pwait(int epfd, struct epoll_event *ev, int maxevents, int timeout
 void __attribute__((constructor)) init_speedhack() {
     static void *real_time_unused;
     shadowhook_init(SHADOWHOOK_MODE_SHARED, false);
-    shadowhook_hook_sym_name("libc.so", "clock_gettime", (void *)new_clock_gettime, (void **)&real_clock_gettime);
-    shadowhook_hook_sym_name("libc.so", "gettimeofday", (void *)new_gettimeofday, (void **)&real_gettimeofday);
-    shadowhook_hook_sym_name("libc.so", "time", (void *)new_time, (void **)&real_time_unused);
-    shadowhook_hook_sym_name("libc.so", "usleep", (void *)new_usleep, (void **)&real_usleep);
-    shadowhook_hook_sym_name("libc.so", "sleep", (void *)new_sleep, (void **)&real_sleep);
-    shadowhook_hook_sym_name("libc.so", "nanosleep", (void *)new_nanosleep, (void **)&real_nanosleep);
-    shadowhook_hook_sym_name("libc.so", "clock_nanosleep", (void *)new_clock_nanosleep, (void **)&real_clock_nanosleep);
-    shadowhook_hook_sym_name("libc.so", "pthread_cond_timedwait", (void *)new_pthread_cond_timedwait, (void **)&real_pthread_cond_timedwait);
-    shadowhook_hook_sym_name("libc.so", "pthread_cond_clockwait", (void *)new_pthread_cond_clockwait, (void **)&real_pthread_cond_clockwait);
-    shadowhook_hook_sym_name("libc.so", "sem_timedwait", (void *)new_sem_timedwait, (void **)&real_sem_timedwait);
-    shadowhook_hook_sym_name("libc.so", "select", (void *)new_select, (void **)&real_select);
-    shadowhook_hook_sym_name("libc.so", "poll", (void *)new_poll, (void **)&real_poll);
-    shadowhook_hook_sym_name("libc.so", "ppoll", (void *)new_ppoll, (void **)&real_ppoll);
-    shadowhook_hook_sym_name("libc.so", "epoll_wait", (void *)new_epoll_wait, (void **)&real_epoll_wait);
-    shadowhook_hook_sym_name("libc.so", "epoll_pwait", (void *)new_epoll_pwait, (void **)&real_epoll_pwait);
+    HOOK("clock_gettime", new_clock_gettime, real_clock_gettime);
+    HOOK("gettimeofday", new_gettimeofday, real_gettimeofday);
+    HOOK("time", new_time, real_time_unused);
+    HOOK("usleep", new_usleep, real_usleep);
+    HOOK("sleep", new_sleep, real_sleep);
+    HOOK("nanosleep", new_nanosleep, real_nanosleep);
+    HOOK("clock_nanosleep", new_clock_nanosleep, real_clock_nanosleep);
+    HOOK("pthread_cond_timedwait", new_pthread_cond_timedwait, real_pthread_cond_timedwait);
+    HOOK("pthread_cond_clockwait", new_pthread_cond_clockwait, real_pthread_cond_clockwait);
+    HOOK("sem_timedwait", new_sem_timedwait, real_sem_timedwait);
+    HOOK("sem_clockwait", new_sem_clockwait, real_sem_clockwait);
+    HOOK("pthread_mutex_timedlock", new_pthread_mutex_timedlock, real_pthread_mutex_timedlock);
+    HOOK("pthread_mutex_clocklock", new_pthread_mutex_clocklock, real_pthread_mutex_clocklock);
+    HOOK("pthread_rwlock_timedrdlock", new_pthread_rwlock_timedrdlock, real_pthread_rwlock_timedrdlock);
+    HOOK("pthread_rwlock_timedwrlock", new_pthread_rwlock_timedwrlock, real_pthread_rwlock_timedwrlock);
+    HOOK("select", new_select, real_select);
+    HOOK("poll", new_poll, real_poll);
+    HOOK("ppoll", new_ppoll, real_ppoll);
+    HOOK("epoll_wait", new_epoll_wait, real_epoll_wait);
+    HOOK("epoll_pwait", new_epoll_pwait, real_epoll_pwait);
     // if a hook failed, fall back to the plain libc function so nothing crashes on a NULL pointer
-    // (pthread_cond_clockwait has no fallback on purpose: if its hook failed it is never called)
+    // (the *_clockwait / *_clocklock functions have no fallback on purpose: API 30+ only, and if
+    // their hook failed they are never called)
     if (!real_clock_gettime) real_clock_gettime = clock_gettime;
     if (!real_gettimeofday)  real_gettimeofday  = (GETTIMEOFDAY)gettimeofday;
     if (!real_usleep)        real_usleep        = usleep;
@@ -344,6 +373,9 @@ void __attribute__((constructor)) init_speedhack() {
     if (!real_clock_nanosleep) real_clock_nanosleep = clock_nanosleep;
     if (!real_pthread_cond_timedwait) real_pthread_cond_timedwait = pthread_cond_timedwait;
     if (!real_sem_timedwait) real_sem_timedwait = sem_timedwait;
+    if (!real_pthread_mutex_timedlock) real_pthread_mutex_timedlock = pthread_mutex_timedlock;
+    if (!real_pthread_rwlock_timedrdlock) real_pthread_rwlock_timedrdlock = pthread_rwlock_timedrdlock;
+    if (!real_pthread_rwlock_timedwrlock) real_pthread_rwlock_timedwrlock = pthread_rwlock_timedwrlock;
     if (!real_select)        real_select        = select;
     if (!real_poll)          real_poll          = poll;
     if (!real_ppoll)         real_ppoll         = ppoll;
