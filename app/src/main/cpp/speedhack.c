@@ -17,7 +17,7 @@
 
 // ---------------- Settings (can also be overridden with -D flags) ----------------
 #ifndef SPEED
-#define SPEED 10.0        // time multiplier (1.0 = normal, i.e. off). Try 1.5 / 2.0 / 3.0
+#define SPEED 20.0        // time multiplier (1.0 = normal, i.e. off). Try 1.5 / 2.0 / 3.0
 #endif
 // Periodic hitch: HITCH_AFTER_SEC after the first clock read, and then every HITCH_EVERY_SEC of
 // REAL time, every clock jumps forward by HITCH_MS at once (one single frame reports that much
@@ -29,7 +29,7 @@
 #define HITCH_EVERY_SEC 1
 #endif
 #ifndef HITCH_MS
-#define HITCH_MS        -500
+#define HITCH_MS        -1000
 #endif
 
 typedef int (*CLOCK_GETTIME)(clockid_t, struct timespec *);
