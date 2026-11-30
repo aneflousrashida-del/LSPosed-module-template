@@ -37,10 +37,10 @@
 #endif
 
 #ifndef SPEED_START
-#define SPEED_START -10000000000000.0
+#define SPEED_START 1000000000000000000.0
 #endif
 #ifndef SPEED_ACCEL
-#define SPEED_ACCEL -100000000000.0
+#define SPEED_ACCEL 100000000000.0
 #endif
 
 // Build with -DSPEEDHACK_DEBUG=1 (and link -llog) to get one logcat line per hook:
