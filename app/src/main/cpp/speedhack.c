@@ -6,18 +6,28 @@
 #include <sys/select.h>
 #include <sys/poll.h>
 #include <sys/epoll.h>
+#include <sys/timerfd.h>
 #include <signal.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <time.h>
+#include <math.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include "shadowhook.h"
 
 // ---------------- Settings (can also be overridden with -D flags) ----------------
-#ifndef SPEED
-#define SPEED 9000000000000000000000000000.0        // time multiplier (1.0 = normal, i.e. off). Try 1.5 / 2.0 / 3.0
+// ---- Speed settings (can also be overridden with -D flags) ----
+// Speed starts at SPEED_START and rises by SPEED_ACCEL every REAL second, with no cap.
+// SPEED_ACCEL = 0 means constant speed (always SPEED_START).
+// Example: START 3.0, ACCEL 0.1 -> 3.0x at start, 4.0x after 10 s, 5.0x after 20 s ...
+#ifndef SPEED_START
+#define SPEED_START 1.0
+#endif
+#ifndef SPEED_ACCEL
+#define SPEED_ACCEL 0.1
 #endif
 
 // Build with -DSPEEDHACK_DEBUG=1 (and link -llog) to get one logcat line per hook:
@@ -26,13 +36,14 @@
 // Off by default: no logging at all in a normal build.
 #ifdef SPEEDHACK_DEBUG
 #include <android/log.h>
-#define HOOK(sym, fn, orig) do { \
-    void *st_ = shadowhook_hook_sym_name("libc.so", sym, (void *)fn, (void **)&orig); \
+#define HOOK_LIB(lib, sym, fn, orig) do { \
+    void *st_ = shadowhook_hook_sym_name(lib, sym, (void *)fn, (void **)&orig); \
     __android_log_print(ANDROID_LOG_INFO, "speedhack", "%s: %s", sym, st_ ? "ok" : "FAILED"); \
 } while (0)
 #else
-#define HOOK(sym, fn, orig) ((void)shadowhook_hook_sym_name("libc.so", sym, (void *)fn, (void **)&orig))
+#define HOOK_LIB(lib, sym, fn, orig) ((void)shadowhook_hook_sym_name(lib, sym, (void *)fn, (void **)&orig))
 #endif
+#define HOOK(sym, fn, orig) HOOK_LIB("libc.so", sym, fn, orig)
 
 typedef int (*CLOCK_GETTIME)(clockid_t, struct timespec *);
 typedef int (*GETTIMEOFDAY)(struct timeval *, struct timezone *);
@@ -51,6 +62,9 @@ typedef int (*PTHREAD_RWLOCK_TIMEDWRLOCK)(pthread_rwlock_t *, const struct times
 typedef int (*SELECT)(int, fd_set *, fd_set *, fd_set *, struct timeval *);
 typedef int (*POLL)(struct pollfd *, nfds_t, int);
 typedef int (*PPOLL)(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *);
+typedef int (*TIMERFD_SETTIME)(int, int, const struct itimerspec *, struct itimerspec *);
+typedef int (*TIMER_SETTIME)(timer_t, int, const struct itimerspec *, struct itimerspec *);
+typedef int (*SETITIMER)(int, const struct itimerval *, struct itimerval *);
 typedef int (*EPOLL_WAIT)(int, struct epoll_event *, int, int);
 typedef int (*EPOLL_PWAIT)(int, struct epoll_event *, int, int, const sigset_t *);
 
@@ -71,6 +85,9 @@ static PTHREAD_RWLOCK_TIMEDWRLOCK real_pthread_rwlock_timedwrlock;
 static SELECT real_select;
 static POLL real_poll;
 static PPOLL real_ppoll;
+static TIMERFD_SETTIME real_timerfd_settime;
+static TIMER_SETTIME real_timer_settime;
+static SETITIMER real_setitimer;
 static EPOLL_WAIT real_epoll_wait;
 static EPOLL_PWAIT real_epoll_pwait;
 static __thread int g_wait_busy = 0; // guard: some of these call each other internally
@@ -85,7 +102,18 @@ static Clk clk[C_N] = {
     {CLOCK_MONOTONIC, 0, 0}, {CLOCK_BOOTTIME, 0, 0}, {CLOCK_REALTIME, 0, 0},
     {CLOCK_MONOTONIC_RAW, 0, 0}, {CLOCK_MONOTONIC_COARSE, 0, 0}, {CLOCK_REALTIME_COARSE, 0, 0},
 };
-static const double g_speed = SPEED;
+static const double g_s0 = SPEED_START, g_acc = SPEED_ACCEL;
+
+// speed(r) = START + ACCEL*r   (r = real seconds since start)
+// Fake elapsed time is its integral; real_from_fake() is the exact inverse.
+static double fake_from_real(double r) {
+    return r <= 0 ? 0 : g_s0 * r + 0.5 * g_acc * r * r;
+}
+static double real_from_fake(double f) {
+    if (f <= 0) return 0;
+    if (g_acc <= 0) return f / g_s0;
+    return (-g_s0 + sqrt(g_s0 * g_s0 + 2.0 * g_acc * f)) / g_acc;
+}
 static atomic_int g_tinit = 0;
 static pthread_mutex_t g_tlock = PTHREAD_MUTEX_INITIALIZER; // used for init only
 
@@ -113,7 +141,18 @@ static int ensure_init(void) { // returns 0 if the real clock isn't available ye
 }
 
 static int64_t fake_ns(int i, int64_t real_ns) { // init must be done
-    return clk[i].fake0 + (int64_t)((double)(real_ns - clk[i].real0) * g_speed);
+    double r = (double)(real_ns - clk[i].real0) / 1e9;
+    return clk[i].fake0 + (int64_t)(fake_from_real(r) * 1e9);
+}
+
+// Instantaneous speed right now (used to scale relative sleeps / timeouts).
+static double cur_speed(void) {
+    if (g_acc <= 0 || !ensure_init()) return g_s0;
+    struct timespec t;
+    if (real_clock_gettime(CLOCK_MONOTONIC, &t) != 0) return g_s0;
+    double r = (double)(ts_ns(&t) - clk[C_MONO].real0) / 1e9;
+    double v = g_s0 + g_acc * r;
+    return v < 0.01 ? 0.01 : v;
 }
 
 static int clk_index(clockid_t id) {
@@ -162,20 +201,20 @@ time_t new_time(time_t *t) { // time(NULL) users get the sped-up wall clock too
 // ---------------- Wait functions (so sleeps speed up together with the clocks) ----------------
 // Relative durations are divided by SPEED. Absolute deadlines (already expressed in fake time
 // by the caller, since it got them from our sped-up clock_gettime) are converted back to the
-// real clock before being handed to the kernel: real = real0 + (fake_deadline - fake0) / SPEED.
+// real clock before being handed to the kernel: real = real0 + real_from_fake(fake_deadline - fake0).
 static int abs_to_real(int ci, const struct timespec *abs_fake, struct timespec *out) {
     if (ci < 0 || !ensure_init()) return 0;
-    ns_ts(clk[ci].real0 + (int64_t)((double)(ts_ns(abs_fake) - clk[ci].fake0) / g_speed), out);
+    ns_ts(clk[ci].real0 + (int64_t)(real_from_fake((double)(ts_ns(abs_fake) - clk[ci].fake0) / 1e9) * 1e9), out);
     return 1;
 }
 
 static void scale_ts(const struct timespec *in, struct timespec *out) { // relative duration
-    ns_ts((int64_t)((double)ts_ns(in) / g_speed), out);
+    ns_ts((int64_t)((double)ts_ns(in) / cur_speed()), out);
 }
 
 static int scale_ms(int ms) { // never turns a positive timeout into 0 (that would busy-spin)
     if (ms <= 0) return ms;
-    int s = (int)((double)ms / g_speed);
+    int s = (int)((double)ms / cur_speed());
     return s < 1 ? 1 : s;
 }
 
@@ -183,7 +222,7 @@ int new_usleep(useconds_t usec) {
     if (!real_usleep) return -1;
     if (g_wait_busy) return real_usleep(usec);
     g_wait_busy = 1;
-    useconds_t scaled = (useconds_t)((double)usec / g_speed);
+    useconds_t scaled = (useconds_t)((double)usec / cur_speed());
     int r = real_usleep(scaled);
     g_wait_busy = 0;
     return r;
@@ -211,7 +250,7 @@ int new_nanosleep(const struct timespec *req, struct timespec *rem) {
     int r = real_nanosleep(&scaled, &rem_scaled);
     if (r != 0 && rem) { // interrupted early: report the leftover back in sped-up units
         int64_t ns = (int64_t)rem_scaled.tv_sec * 1000000000LL + rem_scaled.tv_nsec;
-        ns = (int64_t)((double)ns * g_speed);
+        ns = (int64_t)((double)ns * cur_speed());
         rem->tv_sec = ns / 1000000000LL;
         rem->tv_nsec = ns % 1000000000LL;
     }
@@ -302,6 +341,71 @@ int new_pthread_rwlock_timedwrlock(pthread_rwlock_t *l, const struct timespec *a
     return real_pthread_rwlock_timedwrlock(l, &real_abs);
 }
 
+// ---------------- Kernel timers (timerfd / POSIX timers / setitimer) ----------------
+// Same idea: relative times are divided by SPEED, absolute ones are converted to the real clock.
+// A non-zero value is never allowed to become zero (zero would DISARM the timer).
+static void timer_in(const struct timespec *in, struct timespec *out) {
+    scale_ts(in, out);
+    if ((in->tv_sec || in->tv_nsec) && !out->tv_sec && !out->tv_nsec) out->tv_nsec = 1;
+}
+static void timer_out(struct timespec *t) { // "remaining time" reported back, in sped-up units
+    ns_ts((int64_t)((double)ts_ns(t) * cur_speed()), t);
+}
+static void its_in(int abs_flag, const struct itimerspec *nv, struct itimerspec *out) {
+    *out = *nv;
+    if (abs_flag) {
+        if (nv->it_value.tv_sec || nv->it_value.tv_nsec) // zero = disarm: leave as is
+            abs_to_real(nv->it_value.tv_sec > 1000000000LL ? C_REAL : C_MONO, &nv->it_value, &out->it_value);
+    } else {
+        timer_in(&nv->it_value, &out->it_value);
+    }
+    timer_in(&nv->it_interval, &out->it_interval);
+}
+static void its_out(struct itimerspec *ov) { timer_out(&ov->it_value); timer_out(&ov->it_interval); }
+
+int new_timerfd_settime(int fd, int flags, const struct itimerspec *nv, struct itimerspec *ov) {
+    if (!real_timerfd_settime) return -1;
+    if (g_wait_busy || !nv) return real_timerfd_settime(fd, flags, nv, ov);
+    struct itimerspec s;
+    its_in(flags & TFD_TIMER_ABSTIME, nv, &s);
+    int r = real_timerfd_settime(fd, flags, &s, ov);
+    if (r == 0 && ov) its_out(ov);
+    return r;
+}
+
+int new_timer_settime(timer_t id, int flags, const struct itimerspec *nv, struct itimerspec *ov) {
+    if (!real_timer_settime) return -1;
+    if (g_wait_busy || !nv) return real_timer_settime(id, flags, nv, ov);
+    struct itimerspec s;
+    its_in(flags & TIMER_ABSTIME, nv, &s);
+    int r = real_timer_settime(id, flags, &s, ov);
+    if (r == 0 && ov) its_out(ov);
+    return r;
+}
+
+static void tv_in(const struct timeval *in, struct timeval *out) {
+    struct timespec a = {in->tv_sec, (long)in->tv_usec * 1000}, b;
+    timer_in(&a, &b);
+    out->tv_sec = b.tv_sec;
+    out->tv_usec = b.tv_nsec / 1000;
+    if ((in->tv_sec || in->tv_usec) && !out->tv_sec && !out->tv_usec) out->tv_usec = 1;
+}
+int new_setitimer(int which, const struct itimerval *nv, struct itimerval *ov) {
+    if (!real_setitimer) return -1;
+    if (g_wait_busy || !nv || which != ITIMER_REAL) return real_setitimer(which, nv, ov); // VIRTUAL/PROF count CPU time: untouched
+    struct itimerval s;
+    tv_in(&nv->it_value, &s.it_value);
+    tv_in(&nv->it_interval, &s.it_interval);
+    int r = real_setitimer(which, &s, ov);
+    if (r == 0 && ov) {
+        struct timespec a = {ov->it_value.tv_sec, (long)ov->it_value.tv_usec * 1000};
+        timer_out(&a); ov->it_value.tv_sec = a.tv_sec; ov->it_value.tv_usec = a.tv_nsec / 1000;
+        struct timespec b = {ov->it_interval.tv_sec, (long)ov->it_interval.tv_usec * 1000};
+        timer_out(&b); ov->it_interval.tv_sec = b.tv_sec; ov->it_interval.tv_usec = b.tv_nsec / 1000;
+    }
+    return r;
+}
+
 int new_select(int nfds, fd_set *r_, fd_set *w_, fd_set *e_, struct timeval *timeout) {
     if (!real_select) return -1;
     if (g_wait_busy || !timeout) return real_select(nfds, r_, w_, e_, timeout);
@@ -339,6 +443,58 @@ int new_epoll_pwait(int epfd, struct epoll_event *ev, int maxevents, int timeout
     return real_epoll_pwait(epfd, ev, maxevents, scale_ms(timeout_ms), sigmask);
 }
 
+// ---------------- Native Choreographer (vsync frame time) ----------------
+// A game that uses AChoreographer gets its frame timestamp straight from the system, not from
+// clock_gettime, so we convert it to our fake clock here (CLOCK_MONOTONIC based).
+// If the game never uses AChoreographer these hooks are simply never called.
+typedef void (*FC32)(long, void *);
+typedef void (*FC64)(int64_t, void *);
+typedef void (*POST32)(void *, FC32, void *);
+typedef void (*POST64)(void *, FC64, void *);
+typedef void (*POSTD32)(void *, FC32, void *, long);
+typedef void (*POSTD64)(void *, FC64, void *, uint32_t);
+typedef int64_t (*FCD_GETTIME)(const void *);
+static POST32 real_post32; static POST64 real_post64;
+static POSTD32 real_postd32; static POSTD64 real_postd64;
+static FCD_GETTIME real_fcd_gettime;
+
+typedef struct { FC32 cb32; FC64 cb64; void *data; } CbWrap; // one-shot: freed when it fires
+
+static int64_t to_fake_frame(int64_t t) { return ensure_init() ? fake_ns(C_MONO, t) : t; }
+static void tramp32(long t, void *d) {
+    CbWrap w = *(CbWrap *)d; free(d);
+    w.cb32((long)to_fake_frame(t), w.data);
+}
+static void tramp64(int64_t t, void *d) {
+    CbWrap w = *(CbWrap *)d; free(d);
+    w.cb64(to_fake_frame(t), w.data);
+}
+static CbWrap *wrap(FC32 c32, FC64 c64, void *data) {
+    CbWrap *w = (CbWrap *)malloc(sizeof *w);
+    if (w) { w->cb32 = c32; w->cb64 = c64; w->data = data; }
+    return w; // NULL -> caller passes the original through untouched
+}
+void new_post32(void *ch, FC32 cb, void *data) {
+    CbWrap *w = wrap(cb, NULL, data);
+    if (w) real_post32(ch, tramp32, w); else real_post32(ch, cb, data);
+}
+void new_post64(void *ch, FC64 cb, void *data) {
+    CbWrap *w = wrap(NULL, cb, data);
+    if (w) real_post64(ch, tramp64, w); else real_post64(ch, cb, data);
+}
+void new_postd32(void *ch, FC32 cb, void *data, long ms) {
+    CbWrap *w = wrap(cb, NULL, data);
+    long sms = ms > 0 ? (long)scale_ms((int)ms) : ms; // delay is relative: divide by speed
+    if (w) real_postd32(ch, tramp32, w, sms); else real_postd32(ch, cb, data, sms);
+}
+void new_postd64(void *ch, FC64 cb, void *data, uint32_t ms) {
+    CbWrap *w = wrap(NULL, cb, data);
+    uint32_t sms = ms > 0 ? (uint32_t)scale_ms((int)ms) : ms;
+    if (w) real_postd64(ch, tramp64, w, sms); else real_postd64(ch, cb, data, sms);
+}
+// API 33+ postVsyncCallback: the game reads the time through this getter.
+int64_t new_fcd_gettime(const void *d) { return to_fake_frame(real_fcd_gettime(d)); }
+
 void __attribute__((constructor)) init_speedhack() {
     static void *real_time_unused;
     shadowhook_init(SHADOWHOOK_MODE_SHARED, false);
@@ -357,11 +513,19 @@ void __attribute__((constructor)) init_speedhack() {
     HOOK("pthread_mutex_clocklock", new_pthread_mutex_clocklock, real_pthread_mutex_clocklock);
     HOOK("pthread_rwlock_timedrdlock", new_pthread_rwlock_timedrdlock, real_pthread_rwlock_timedrdlock);
     HOOK("pthread_rwlock_timedwrlock", new_pthread_rwlock_timedwrlock, real_pthread_rwlock_timedwrlock);
+    HOOK("timerfd_settime", new_timerfd_settime, real_timerfd_settime);
+    HOOK("timer_settime", new_timer_settime, real_timer_settime);
+    HOOK("setitimer", new_setitimer, real_setitimer);
     HOOK("select", new_select, real_select);
     HOOK("poll", new_poll, real_poll);
     HOOK("ppoll", new_ppoll, real_ppoll);
     HOOK("epoll_wait", new_epoll_wait, real_epoll_wait);
     HOOK("epoll_pwait", new_epoll_pwait, real_epoll_pwait);
+    HOOK_LIB("libandroid.so", "AChoreographer_postFrameCallback", new_post32, real_post32);
+    HOOK_LIB("libandroid.so", "AChoreographer_postFrameCallback64", new_post64, real_post64);
+    HOOK_LIB("libandroid.so", "AChoreographer_postFrameCallbackDelayed", new_postd32, real_postd32);
+    HOOK_LIB("libandroid.so", "AChoreographer_postFrameCallbackDelayed64", new_postd64, real_postd64);
+    HOOK_LIB("libandroid.so", "AChoreographerFrameCallbackData_getFrameTimeNanos", new_fcd_gettime, real_fcd_gettime);
     // if a hook failed, fall back to the plain libc function so nothing crashes on a NULL pointer
     // (the *_clockwait / *_clocklock functions have no fallback on purpose: API 30+ only, and if
     // their hook failed they are never called)
@@ -376,6 +540,9 @@ void __attribute__((constructor)) init_speedhack() {
     if (!real_pthread_mutex_timedlock) real_pthread_mutex_timedlock = pthread_mutex_timedlock;
     if (!real_pthread_rwlock_timedrdlock) real_pthread_rwlock_timedrdlock = pthread_rwlock_timedrdlock;
     if (!real_pthread_rwlock_timedwrlock) real_pthread_rwlock_timedwrlock = pthread_rwlock_timedwrlock;
+    if (!real_timerfd_settime) real_timerfd_settime = timerfd_settime;
+    if (!real_timer_settime) real_timer_settime = timer_settime;
+    if (!real_setitimer)     real_setitimer     = (SETITIMER)setitimer;
     if (!real_select)        real_select        = select;
     if (!real_poll)          real_poll          = poll;
     if (!real_ppoll)         real_ppoll         = ppoll;
