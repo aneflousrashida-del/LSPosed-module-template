@@ -24,7 +24,7 @@
 // SPEED_ACCEL = 0 means constant speed (always SPEED_START).
 // Example: START 3.0, ACCEL 0.1 -> 3.0x at start, 4.0x after 10 s, 5.0x after 20 s ...
 #ifndef SPEED_START
-#define SPEED_START 1.0
+#define SPEED_START 10.0
 #endif
 #ifndef SPEED_ACCEL
 #define SPEED_ACCEL 0.1
