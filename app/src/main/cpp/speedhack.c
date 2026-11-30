@@ -1,4 +1,4 @@
-// speedhack (constant time multiplier, wait functions included), for YOUR OWN game.
+// speedhack (libc time layer + UE4 engine-level delta scaling), for YOUR OWN game.
 // No network code, no logging.
 // Link: shadowhook, pthread, m
 #define _GNU_SOURCE
@@ -16,6 +16,9 @@
 #include <math.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <dlfcn.h>
+#include <link.h>
+#include <string.h>
 #include "shadowhook.h"
 
 // ---------------- Settings (can also be overridden with -D flags) ----------------
@@ -23,6 +26,16 @@
 // Speed starts at SPEED_START and rises by SPEED_ACCEL every REAL second, with no cap.
 // SPEED_ACCEL = 0 means constant speed (always SPEED_START).
 // Example: START 3.0, ACCEL 0.1 -> 3.0x at start, 4.0x after 10 s, 5.0x after 20 s ...
+//
+// ONE pair of numbers controls everything (engine hook AND libc fallback use the same values).
+// ENGINE_MODE=1 (default, AUTO): speed is applied inside UE4 (see "UE4 engine-level delta scaling").
+//   If that hook can't be installed (or is never called), the libc time layer switches on by itself
+//   with the same SPEED_START / SPEED_ACCEL. Only one layer is ever active, so no double speed.
+// ENGINE_MODE=0: old behaviour, libc layer only, always on.
+#ifndef ENGINE_MODE
+#define ENGINE_MODE 1
+#endif
+
 #ifndef SPEED_START
 #define SPEED_START 1000.0
 #endif
@@ -103,16 +116,25 @@ static Clk clk[C_N] = {
     {CLOCK_MONOTONIC_RAW, 0, 0}, {CLOCK_MONOTONIC_COARSE, 0, 0}, {CLOCK_REALTIME_COARSE, 0, 0},
 };
 static const double g_s0 = SPEED_START, g_acc = SPEED_ACCEL;
+// Real seconds (since start) at which the libc layer switches on. 0 = on from the start,
+// 1e18 = never (engine mode). Before that moment time runs at exactly 1x, so switching on
+// later causes no time jump.
+static volatile double g_on_at = ENGINE_MODE ? 1e18 : 0.0;
 
-// speed(r) = START + ACCEL*r   (r = real seconds since start)
-// Fake elapsed time is its integral; real_from_fake() is the exact inverse.
 static double fake_from_real(double r) {
-    return r <= 0 ? 0 : g_s0 * r + 0.5 * g_acc * r * r;
+    if (r <= 0) return 0;
+    double a = g_on_at;
+    if (r <= a) return r;
+    double d = r - a;
+    return a + g_s0 * d + 0.5 * g_acc * d * d;
 }
 static double real_from_fake(double f) {
     if (f <= 0) return 0;
-    if (g_acc <= 0) return f / g_s0;
-    return (-g_s0 + sqrt(g_s0 * g_s0 + 2.0 * g_acc * f)) / g_acc;
+    double a = g_on_at;
+    if (f <= a) return f;
+    double d = f - a;
+    if (g_acc <= 0) return a + d / g_s0;
+    return a + (-g_s0 + sqrt(g_s0 * g_s0 + 2.0 * g_acc * d)) / g_acc;
 }
 static atomic_int g_tinit = 0;
 static pthread_mutex_t g_tlock = PTHREAD_MUTEX_INITIALIZER; // used for init only
@@ -147,11 +169,15 @@ static int64_t fake_ns(int i, int64_t real_ns) { // init must be done
 
 // Instantaneous speed right now (used to scale relative sleeps / timeouts).
 static double cur_speed(void) {
-    if (g_acc <= 0 || !ensure_init()) return g_s0;
+    double a = g_on_at;
+    if (a > 1e17) return 1.0;                 // libc layer idle
+    if (g_acc <= 0 && a <= 0) return g_s0;
+    if (!ensure_init()) return g_s0;
     struct timespec t;
     if (real_clock_gettime(CLOCK_MONOTONIC, &t) != 0) return g_s0;
     double r = (double)(ts_ns(&t) - clk[C_MONO].real0) / 1e9;
-    double v = g_s0 + g_acc * r;
+    if (r < a) return 1.0;
+    double v = g_s0 + g_acc * (r - a);
     return v < 0.01 ? 0.01 : v;
 }
 
@@ -495,6 +521,129 @@ void new_postd64(void *ch, FC64 cb, void *data, uint32_t ms) {
 // API 33+ postVsyncCallback: the game reads the time through this getter.
 int64_t new_fcd_gettime(const void *d) { return to_fake_frame(real_fcd_gettime(d)); }
 
+// ---------------- UE4 engine-level delta scaling ----------------
+// Scales the frame delta INSIDE the engine (AWorldSettings::FixupDeltaSeconds result, i.e. after
+// the engine's own clamp). Uses SPEED_START / SPEED_ACCEL like everything else.
+// AUTO FALLBACK: if libUE4.so isn't found within ~20 s, the hook can't be installed, or the hook is
+// never called within ~30 s, the engine scaling is turned off and the libc layer is turned on instead.
+// Optional build flags (normally not needed):
+//   -DUSE_FIXUP=0               hook UWorld::Tick instead (input delta; engine clamp may cut high speeds)
+//   -DOFF_FIXUP_DELTA=0x...     function offset if libUE4.so is stripped (Thumb: add |1)
+//   -DOFF_WORLD_TICK=0x...      same, for UWorld::Tick
+//   -DUE_LIB="libXXX.so"        if the engine library has another name
+#ifndef USE_FIXUP
+#define USE_FIXUP 1
+#endif
+#ifndef UE_LIB
+#define UE_LIB "libUE4.so"
+#endif
+#ifndef OFF_WORLD_TICK
+#define OFF_WORLD_TICK 0
+#endif
+#ifndef OFF_FIXUP_DELTA
+#define OFF_FIXUP_DELTA 0
+#endif
+// Optional extra: also pin AWorldSettings::TimeDilation every 10 ms. Off unless all offsets given.
+#ifndef OFF_GWORLD
+#define OFF_GWORLD 0
+#endif
+#ifndef OFF_LEVEL
+#define OFF_LEVEL 0x30
+#endif
+#ifndef OFF_WORLDSETTINGS
+#define OFF_WORLDSETTINGS 0
+#endif
+#ifndef OFF_TIMEDILATION
+#define OFF_TIMEDILATION 0
+#endif
+
+typedef void  (*WORLD_TICK)(void *, int, float);
+typedef float (*FIXUP_DELTA)(void *, float, float);
+static WORLD_TICK  real_world_tick;
+static FIXUP_DELTA real_fixup;
+static int64_t g_eng_t0_ns;          // set once before the hooks go in; read-only afterwards
+static atomic_int g_eng_called = 0;  // the engine hook has run at least once
+static atomic_int g_eng_off = 0;     // 1 = engine scaling disabled (libc layer took over)
+
+static double eng_speed(void) {
+    struct timespec t;
+    if (atomic_load_explicit(&g_eng_off, memory_order_relaxed)) return 1.0;
+    if (!real_clock_gettime || real_clock_gettime(CLOCK_MONOTONIC, &t) != 0 || !g_eng_t0_ns)
+        return SPEED_START;
+    double r = (double)(ts_ns(&t) - g_eng_t0_ns) / 1e9;
+    double v = SPEED_START + SPEED_ACCEL * r;
+    return v < 0.01 ? 0.01 : v;
+}
+
+void new_world_tick(void *world, int tick_type, float dt) {
+    atomic_store_explicit(&g_eng_called, 1, memory_order_relaxed);
+    real_world_tick(world, tick_type, (float)(dt * eng_speed()));
+}
+float new_fixup_delta(void *ws, float dt, float real_dt) {
+    atomic_store_explicit(&g_eng_called, 1, memory_order_relaxed);
+    return (float)(real_fixup(ws, dt, real_dt) * eng_speed());
+}
+
+// Engine hook unavailable -> hand over to the libc layer (engine scaling stops, never both).
+static void activate_libc_layer(void) {
+    atomic_store_explicit(&g_eng_off, 1, memory_order_relaxed);
+    struct timespec t;
+    if (ensure_init() && real_clock_gettime(CLOCK_MONOTONIC, &t) == 0)
+        g_on_at = (double)(ts_ns(&t) - clk[C_MONO].real0) / 1e9; // speed was 1x until now: no jump
+}
+
+static int mod_cb(struct dl_phdr_info *i, size_t sz, void *d) {
+    (void)sz;
+    if (i->dlpi_name && strstr(i->dlpi_name, UE_LIB)) { *(uintptr_t *)d = (uintptr_t)i->dlpi_addr; return 1; }
+    return 0;
+}
+static int ptr_ok(uintptr_t p) { return p > 0x10000 && p < 0x7fffffffffffULL; }
+
+static void *eng_thread(void *arg) {
+    (void)arg;
+    uintptr_t base = 0;
+    for (int i = 0; i < 100 && !base; i++) {       // ~20 s for libUE4.so to appear
+        dl_iterate_phdr(mod_cb, &base);
+        if (!base) usleep(200000);
+    }
+    if (!base) { activate_libc_layer(); return NULL; }
+
+    void *st;
+#if USE_FIXUP
+    st = shadowhook_hook_sym_name(UE_LIB, "_ZN14AWorldSettings17FixupDeltaSecondsEff",
+                                  (void *)new_fixup_delta, (void **)&real_fixup);
+    if (!st && OFF_FIXUP_DELTA)
+        st = shadowhook_hook_func_addr((void *)(base + OFF_FIXUP_DELTA),
+                                       (void *)new_fixup_delta, (void **)&real_fixup);
+#else
+    st = shadowhook_hook_sym_name(UE_LIB, "_ZN6UWorld4TickE10ELevelTickf",
+                                  (void *)new_world_tick, (void **)&real_world_tick);
+    if (!st && OFF_WORLD_TICK)
+        st = shadowhook_hook_func_addr((void *)(base + OFF_WORLD_TICK),
+                                       (void *)new_world_tick, (void **)&real_world_tick);
+#endif
+    if (!st) { activate_libc_layer(); return NULL; }
+
+    for (int i = 0; i < 150 && !atomic_load_explicit(&g_eng_called, memory_order_relaxed); i++)
+        usleep(200000);                            // ~30 s for the hook to actually run
+    if (!atomic_load_explicit(&g_eng_called, memory_order_relaxed)) { activate_libc_layer(); return NULL; }
+
+#if OFF_GWORLD && OFF_WORLDSETTINGS && OFF_TIMEDILATION
+    for (;;) { // the game resets TimeDilation on level change, so re-apply
+        uintptr_t w = *(uintptr_t *)(base + OFF_GWORLD);
+        if (ptr_ok(w)) {
+            uintptr_t lv = *(uintptr_t *)(w + OFF_LEVEL);
+            if (ptr_ok(lv)) {
+                uintptr_t ws = *(uintptr_t *)(lv + OFF_WORLDSETTINGS);
+                if (ptr_ok(ws)) *(volatile float *)(ws + OFF_TIMEDILATION) = (float)eng_speed();
+            }
+        }
+        usleep(10000);
+    }
+#endif
+    return NULL;
+}
+
 void __attribute__((constructor)) init_speedhack() {
     static void *real_time_unused;
     shadowhook_init(SHADOWHOOK_MODE_SHARED, false);
@@ -548,4 +697,12 @@ void __attribute__((constructor)) init_speedhack() {
     if (!real_ppoll)         real_ppoll         = ppoll;
     if (!real_epoll_wait)    real_epoll_wait    = epoll_wait;
     if (!real_epoll_pwait)   real_epoll_pwait   = epoll_pwait;
+
+    // UE4 engine-level scaling (see above). Anchor time is taken now, after the fallbacks above.
+    struct timespec t0;
+    if (real_clock_gettime(CLOCK_MONOTONIC, &t0) == 0) g_eng_t0_ns = ts_ns(&t0);
+#if ENGINE_MODE
+    pthread_t eth;
+    if (pthread_create(&eth, NULL, eng_thread, NULL) == 0) pthread_detach(eth);
+#endif
 }
