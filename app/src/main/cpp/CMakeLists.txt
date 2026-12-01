@@ -4,5 +4,5 @@ project("speedhack")
 find_package(shadowhook REQUIRED CONFIG)
 find_library(log-lib log)
 
-add_library(speedhack SHARED speedhack.c)
+add_library(speedhack SHARED speedhack.cpp)
 target_link_libraries(speedhack ${log-lib} m shadowhook::shadowhook)
