@@ -25,7 +25,7 @@ struct ClockState {
     int64_t last_fake;
     bool initialized;
 };
-static ClockState clock_states = {0};
+static ClockState *clock_states = nullptr;
 
 typedef int (*CG_T)(clockid_t, struct timespec *);
 typedef int (*GT_T)(struct timeval *, void *);
@@ -55,21 +55,24 @@ static inline bool is_valid_clock(clockid_t id) {
 
 static int64_t calculate_fake_time(clockid_t id, int64_t current_real) {
     pthread_mutex_lock(&time_lock);
-    ClockState &st = clock_states[id];
-    if (!st.initialized) {
-        st.last_real = current_real;
-        st.last_fake = current_real;
-        st.initialized = true;
+    if (!clock_states) {
+        clock_states = (ClockState *)calloc(16, sizeof(ClockState));
+    }
+    ClockState *st = clock_states + id;
+    if (!st->initialized) {
+        st->last_real = current_real;
+        st->last_fake = current_real;
+        st->initialized = true;
         pthread_mutex_unlock(&time_lock);
         return current_real;
     }
 
-    int64_t delta_real = current_real - st.last_real;
+    int64_t delta_real = current_real - st->last_real;
     if (delta_real > 0) {
-        st.last_fake += (int64_t)((double)delta_real * current_speed);
-        st.last_real = current_real;
+        st->last_fake += (int64_t)((double)delta_real * current_speed);
+        st->last_real = current_real;
     }
-    int64_t result = st.last_fake;
+    int64_t result = st->last_fake;
     pthread_mutex_unlock(&time_lock);
     return result;
 }
@@ -115,14 +118,17 @@ static void hook_vdso() {
     FILE *fp = fopen("/proc/self/maps", "r");
     if (!fp) return;
 
-    char line;
+    char *line = (char *)malloc(512);
+    if (!line) { fclose(fp); return; }
+
     uintptr_t vdso_base = 0;
-    while (fgets(line, sizeof(line), fp)) {
+    while (fgets(line, 512, fp)) {
         if (strstr(line, "[vdso]")) {
             sscanf(line, "%lx-", &vdso_base);
             break;
         }
     }
+    free(line);
     fclose(fp);
 
     if (!vdso_base) return;
@@ -133,10 +139,11 @@ static void hook_vdso() {
     uintptr_t load_bias = vdso_base;
 
     for (int i = 0; i < ehdr->e_phnum; i++) {
-        if (phdr[i].p_type == PT_LOAD && phdr[i].p_offset == 0) {
-            load_bias = vdso_base - phdr[i].p_vaddr;
-        } else if (phdr[i].p_type == PT_DYNAMIC) {
-            dyn = (Elf64_Dyn *)(vdso_base + phdr[i].p_offset);
+        Elf64_Phdr *p = phdr + i;
+        if (p->p_type == PT_LOAD && p->p_offset == 0) {
+            load_bias = vdso_base - p->p_vaddr;
+        } else if (p->p_type == PT_DYNAMIC) {
+            dyn = (Elf64_Dyn *)(vdso_base + p->p_offset);
         }
     }
 
@@ -153,11 +160,12 @@ static void hook_vdso() {
     }
 
     if (symtab && strtab && hashtab) {
-        uint32_t nchain = hashtab;
+        uint32_t nchain = *(hashtab + 1);
         for (uint32_t i = 0; i < nchain; i++) {
-            const char *name = strtab + symtab[i].st_name;
+            Elf64_Sym *sym = symtab + i;
+            const char *name = strtab + sym->st_name;
             if (strcmp(name, "__kernel_clock_gettime") == 0) {
-                void *target_addr = (void *)(load_bias + symtab[i].st_value);
+                void *target_addr = (void *)(load_bias + sym->st_value);
                 shadowhook_hook_func_addr(target_addr, (void *)new_vdso_cg, (void **)&real_vdso_cg);
                 LOGI("Hooked vDSO __kernel_clock_gettime at %p", target_addr);
                 break;
