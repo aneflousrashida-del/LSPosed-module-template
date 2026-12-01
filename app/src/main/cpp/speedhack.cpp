@@ -15,11 +15,9 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "SpeedhackNative", __VA_ARGS__)
 #define NSEC 1000000000LL
 
-// --- حدود السرعة (يمكنك تعديلها من هنا) ---
-#define MIN_SPEED 0.1
-#define MAX_SPEED 20.0
+// السرعة الثابتة المطلوبة
+static double current_speed = 2.0;
 
-static double current_speed = 1.0;
 static pthread_mutex_t time_lock = PTHREAD_MUTEX_INITIALIZER;
 
 struct ClockState {
@@ -27,7 +25,7 @@ struct ClockState {
     int64_t last_fake;
     bool initialized;
 };
-static ClockState clock_states[16] = {0};
+static ClockState clock_states = {0};
 
 typedef int (*CG_T)(clockid_t, struct timespec *);
 typedef int (*GT_T)(struct timeval *, void *);
@@ -117,7 +115,7 @@ static void hook_vdso() {
     FILE *fp = fopen("/proc/self/maps", "r");
     if (!fp) return;
 
-    char line[256];
+    char line;
     uintptr_t vdso_base = 0;
     while (fgets(line, sizeof(line), fp)) {
         if (strstr(line, "[vdso]")) {
@@ -155,7 +153,7 @@ static void hook_vdso() {
     }
 
     if (symtab && strtab && hashtab) {
-        uint32_t nchain = hashtab[1];
+        uint32_t nchain = hashtab;
         for (uint32_t i = 0; i < nchain; i++) {
             const char *name = strtab + symtab[i].st_name;
             if (strcmp(name, "__kernel_clock_gettime") == 0) {
@@ -169,21 +167,11 @@ static void hook_vdso() {
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_example_module_MainModule_setSpeed(JNIEnv *env, jclass clazz, jdouble speed) {
-    if (speed < MIN_SPEED) speed = MIN_SPEED;
-    if (speed > MAX_SPEED) speed = MAX_SPEED;
-    pthread_mutex_lock(&time_lock);
-    current_speed = speed;
-    pthread_mutex_unlock(&time_lock);
-    LOGI("Speed updated to: %.2fx", speed);
-}
-
-extern "C" JNIEXPORT void JNICALL
 Java_com_example_module_MainModule_initNativeHooks(JNIEnv *env, jclass clazz) {
     shadowhook_init(SHADOWHOOK_MODE_SHARED, false);
     shadowhook_hook_sym_name("libc.so", "clock_gettime", (void *)new_cg, (void **)&real_cg);
     shadowhook_hook_sym_name("libc.so", "gettimeofday", (void *)new_gt, (void **)&real_gt);
     shadowhook_hook_sym_name("libc.so", "epoll_wait", (void *)new_epoll, (void **)&real_epoll);
     hook_vdso();
-    LOGI("Native speedhack hooks initialized successfully.");
+    LOGI("Native speedhack active at %.2fx", current_speed);
 }
