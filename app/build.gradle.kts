@@ -63,6 +63,6 @@ android {
 
 dependencies {
     compileOnly("androidx.annotation:annotation:1.9.1")
-    compileOnly("io.github.libxposed:api")
+    compileOnly("de.robv.android.xposed:api:82")
     implementation("com.bytedance.android:shadowhook:1.0.9")
 }
