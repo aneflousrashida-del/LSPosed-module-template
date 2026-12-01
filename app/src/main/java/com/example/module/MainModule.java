@@ -15,11 +15,8 @@ import androidx.annotation.NonNull;
 
 import java.lang.reflect.Method;
 
-import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.XposedModuleInterface;
-import io.github.libxposed.api.annotations.AfterInvocation;
-import io.github.libxposed.api.annotations.XposedHooker;
 
 public class MainModule extends XposedModule {
 
@@ -30,18 +27,14 @@ public class MainModule extends XposedModule {
     public static native void initNativeHooks();
     public static native void setSpeed(double speed);
 
-    public MainModule(@NonNull XposedInterface base, @NonNull XposedModuleInterface.ModuleLoadedParam param) {
-        super(base, param);
-    }
-
     @Override
     public void onPackageReady(@NonNull XposedModuleInterface.PackageReadyParam param) {
         super.onPackageReady(param);
 
         if (!isNativeLoaded) {
             try {
-                // جلب مسار مجلد المكتبات الخاص بوحدة Xposed نفسها وليس اللعبة
-                String nativeLibDir = getApplicationInfo().nativeLibraryDir;
+                // جلب مسار مكتبات الوحدة باستخدام الدالة الرسمية في libxposed 102
+                String nativeLibDir = getModuleApplicationInfo().nativeLibraryDir;
                 System.load(nativeLibDir + "/libshadowhook.so");
                 System.load(nativeLibDir + "/libspeedhack.so");
 
@@ -49,28 +42,22 @@ public class MainModule extends XposedModule {
                 isNativeLoaded = true;
                 log(Log.INFO, TAG, "Speedhack loaded successfully in: " + param.getPackageName());
             } catch (Throwable t) {
-                log(Log.ERROR, TAG, "Failed to load native libraries from " + getApplicationInfo().nativeLibraryDir, t);
+                log(Log.ERROR, TAG, "Failed to load native libraries", t);
             }
         }
 
-        // ربط دالة Activity.onCreate لإظهار لوحة التحكم داخل اللعبة
+        // ربط دالة Activity.onCreate باستخدام نظام Interceptor الحديث
         try {
             Method onCreateMethod = Activity.class.getDeclaredMethod("onCreate", Bundle.class);
-            hook(onCreateMethod, ActivityOnCreateHooker.class);
+            hook(onCreateMethod).intercept(chain -> {
+                Object result = chain.proceed();
+                if (isNativeLoaded && chain.getThisObject() instanceof Activity activity) {
+                    addFloatingControl(activity);
+                }
+                return result;
+            });
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "Failed to hook Activity.onCreate", t);
-        }
-    }
-
-    @XposedHooker
-    public static class ActivityOnCreateHooker implements XposedInterface.Hooker {
-        @AfterInvocation
-        public static void after(@NonNull XposedInterface.AfterHookCallback callback) {
-            if (!isNativeLoaded) return;
-            Activity activity = (Activity) callback.getThisObject();
-            if (activity != null) {
-                addFloatingControl(activity);
-            }
         }
     }
 
@@ -124,4 +111,5 @@ public class MainModule extends XposedModule {
 
         rootLayout.addView(panel, params);
     }
-}
+        }
+        
