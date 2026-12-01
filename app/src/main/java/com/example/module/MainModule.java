@@ -1,11 +1,13 @@
+
 package com.example.module;
 
-import android.util.Log;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileReader;
+import java.io.FileWriter;
 import java.io.InputStream;
+import java.lang.reflect.Method;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import de.robv.android.xposed.IXposedHookLoadPackage;
@@ -13,7 +15,6 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class MainModule implements IXposedHookLoadPackage {
 
-    private static final String TAG = "Speedhack";
     private static boolean isNativeLoaded = false;
 
     public static native void initNativeHooks();
@@ -24,12 +25,18 @@ public class MainModule implements IXposedHookLoadPackage {
             return;
         }
 
-        // الخطة الاحتياطية: نسخ المكتبات إلى مجلد الكاش الداخلي للعبة لتجاوز قيود أندرويد 15
-        try {
-            File cacheDir = new File(lpparam.appInfo.dataDir, "cache");
-            if (!cacheDir.exists()) cacheDir.mkdirs();
+        File cacheDir = new File(lpparam.appInfo.dataDir, "cache");
+        if (!cacheDir.exists()) cacheDir.mkdirs();
+        File logFile = new File(cacheDir, "speedhack_log.txt");
 
+        writeLog(logFile, "1. handleLoadPackage triggered for: " + lpparam.packageName);
+        xposedLog("Speedhack: handleLoadPackage triggered!");
+
+        // المحاولة 1: استخراج المكتبات إلى كاش اللعبة وتشغيلها
+        try {
             String moduleApkPath = findModuleApkPath();
+            writeLog(logFile, "2. Module APK path: " + moduleApkPath);
+
             if (moduleApkPath != null) {
                 File outShadow = new File(cacheDir, "libshadowhook.so");
                 File outSpeed = new File(cacheDir, "libspeedhack.so");
@@ -41,23 +48,41 @@ public class MainModule implements IXposedHookLoadPackage {
                 System.load(outSpeed.getAbsolutePath());
                 initNativeHooks();
                 isNativeLoaded = true;
-                Log.i(TAG, "SUCCESS (Cache Method)! Speedhack 2.0x active!");
+                writeLog(logFile, "3. SUCCESS! Speedhack 2.0x active via Cache!");
+                xposedLog("Speedhack: SUCCESS 2.0x active via Cache!");
                 return;
             }
         } catch (Throwable t) {
-            Log.e(TAG, "Cache method failed: " + t.getMessage());
+            writeLog(logFile, "Cache error: " + t.toString());
+            xposedLog("Speedhack Cache error: " + t.getMessage());
         }
 
-        // المحاولة القياسية كخيار ثانٍ
+        // المحاولة 2: التحميل المباشر
         try {
             System.loadLibrary("shadowhook");
             System.loadLibrary("speedhack");
             initNativeHooks();
             isNativeLoaded = true;
-            Log.i(TAG, "SUCCESS (Direct Method)! Speedhack 2.0x active!");
+            writeLog(logFile, "3. SUCCESS! Speedhack 2.0x active via Direct!");
+            xposedLog("Speedhack: SUCCESS 2.0x active via Direct!");
         } catch (Throwable t) {
-            Log.e(TAG, "Direct method failed: " + t.getMessage());
+            writeLog(logFile, "Direct error: " + t.toString());
+            xposedLog("Speedhack Direct error: " + t.getMessage());
         }
+    }
+
+    private void xposedLog(String msg) {
+        try {
+            Class<?> bridge = Class.forName("de.robv.android.xposed.XposedBridge");
+            Method logMethod = bridge.getMethod("log", String.class);
+            logMethod.invoke(null, msg);
+        } catch (Throwable ignored) {}
+    }
+
+    private void writeLog(File file, String text) {
+        try (FileWriter fw = new FileWriter(file, true)) {
+            fw.write(text + "\n");
+        } catch (Throwable ignored) {}
     }
 
     private String findModuleApkPath() {
