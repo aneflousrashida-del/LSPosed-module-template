@@ -1,20 +1,7 @@
 package com.example.module;
 
-import android.app.Activity;
-import android.graphics.Color;
-import android.os.Bundle;
 import android.util.Log;
-import android.view.Gravity;
-import android.view.ViewGroup;
-import android.widget.Button;
-import android.widget.FrameLayout;
-import android.widget.LinearLayout;
-import android.widget.TextView;
-
 import androidx.annotation.NonNull;
-
-import java.lang.reflect.Method;
-
 import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.XposedModuleInterface;
 
@@ -22,94 +9,45 @@ public class MainModule extends XposedModule {
 
     private static final String TAG = "Speedhack";
     private static boolean isNativeLoaded = false;
-    private static double currentSpeed = 1.0;
 
     public static native void initNativeHooks();
-    public static native void setSpeed(double speed);
 
+    // استدعاء لـ API 101 (في حال اعتبرها ShizuPosed وحدة 101)
+    @Override
+    public void onPackageLoaded(@NonNull XposedModuleInterface.PackageLoadedParam param) {
+        super.onPackageLoaded(param);
+        activateSpeedhack(param.getPackageName());
+    }
+
+    // استدعاء لـ API 102 (الإصدار الحديث)
     @Override
     public void onPackageReady(@NonNull XposedModuleInterface.PackageReadyParam param) {
         super.onPackageReady(param);
+        activateSpeedhack(param.getPackageName());
+    }
 
-        if (!isNativeLoaded) {
+    private void activateSpeedhack(String packageName) {
+        if (isNativeLoaded) return;
+        try {
+            // في بيئة libxposed، يتم ربط مكتبات الوحدة تلقائياً بـ ClassLoader
+            System.loadLibrary("shadowhook");
+            System.loadLibrary("speedhack");
+
+            initNativeHooks();
+            isNativeLoaded = true;
+            log(Log.INFO, TAG, "SUCCESS! Speedhack 2.0x active in: " + packageName);
+        } catch (Throwable t) {
+            // محاولة بديلة عبر المسار المباشر إذا فشل التحميل الافتراضي
             try {
-                // جلب مسار مكتبات الوحدة باستخدام الدالة الرسمية في libxposed 102
-                String nativeLibDir = getModuleApplicationInfo().nativeLibraryDir;
-                System.load(nativeLibDir + "/libshadowhook.so");
-                System.load(nativeLibDir + "/libspeedhack.so");
-
+                String dir = getModuleApplicationInfo().nativeLibraryDir;
+                System.load(dir + "/libshadowhook.so");
+                System.load(dir + "/libspeedhack.so");
                 initNativeHooks();
                 isNativeLoaded = true;
-                log(Log.INFO, TAG, "Speedhack loaded successfully in: " + param.getPackageName());
-            } catch (Throwable t) {
-                log(Log.ERROR, TAG, "Failed to load native libraries", t);
+                log(Log.INFO, TAG, "SUCCESS (Fallback)! Speedhack 2.0x active in: " + packageName);
+            } catch (Throwable t2) {
+                log(Log.ERROR, TAG, "CRITICAL: Failed to load native libs in " + packageName, t2);
             }
         }
-
-        // ربط دالة Activity.onCreate باستخدام نظام Interceptor الحديث
-        try {
-            Method onCreateMethod = Activity.class.getDeclaredMethod("onCreate", Bundle.class);
-            hook(onCreateMethod).intercept(chain -> {
-                Object result = chain.proceed();
-                if (isNativeLoaded && chain.getThisObject() instanceof Activity activity) {
-                    addFloatingControl(activity);
-                }
-                return result;
-            });
-        } catch (Throwable t) {
-            log(Log.ERROR, TAG, "Failed to hook Activity.onCreate", t);
-        }
     }
-
-    private static void addFloatingControl(Activity activity) {
-        FrameLayout rootLayout = activity.findViewById(android.R.id.content);
-        if (rootLayout == null) return;
-
-        // تجنب تكرار اللوحة إذا تم استدعاء onCreate أكثر من مرة
-        if (rootLayout.findViewWithTag("speedhack_panel") != null) return;
-
-        LinearLayout panel = new LinearLayout(activity);
-        panel.setTag("speedhack_panel");
-        panel.setOrientation(LinearLayout.HORIZONTAL);
-        panel.setBackgroundColor(Color.parseColor("#B0000000"));
-        panel.setPadding(12, 6, 12, 6);
-
-        TextView speedText = new TextView(activity);
-        speedText.setText(currentSpeed + "x");
-        speedText.setTextColor(Color.WHITE);
-        speedText.setPadding(16, 0, 16, 0);
-
-        Button btnDown = new Button(activity);
-        btnDown.setText("-");
-        btnDown.setOnClickListener(v -> {
-            currentSpeed = (currentSpeed <= 1.0) ? Math.max(0.1, currentSpeed - 0.2) : currentSpeed - 1.0;
-            currentSpeed = Math.round(currentSpeed * 10.0) / 10.0;
-            setSpeed(currentSpeed);
-            speedText.setText(currentSpeed + "x");
-        });
-
-        Button btnUp = new Button(activity);
-        btnUp.setText("+");
-        btnUp.setOnClickListener(v -> {
-            currentSpeed = (currentSpeed < 1.0) ? currentSpeed + 0.2 : currentSpeed + 1.0;
-            currentSpeed = Math.round(currentSpeed * 10.0) / 10.0;
-            setSpeed(currentSpeed);
-            speedText.setText(currentSpeed + "x");
-        });
-
-        panel.addView(btnDown);
-        panel.addView(speedText);
-        panel.addView(btnUp);
-
-        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        params.gravity = Gravity.TOP | Gravity.END;
-        params.topMargin = 80;
-        params.rightMargin = 20;
-
-        rootLayout.addView(panel, params);
-    }
-        }
-        
+}
