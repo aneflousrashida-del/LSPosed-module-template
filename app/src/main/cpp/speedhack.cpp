@@ -16,7 +16,7 @@
 #define NSEC 1000000000LL
 
 // السرعة الثابتة المطلوبة
-static double current_speed = 2.0;
+static double current_speed = 4.0;
 
 static pthread_mutex_t time_lock = PTHREAD_MUTEX_INITIALIZER;
 
