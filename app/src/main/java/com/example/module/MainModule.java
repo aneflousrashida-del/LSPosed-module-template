@@ -1,8 +1,10 @@
 package com.example.module;
 
 import android.util.Log;
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.FileReader;
 import java.io.InputStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -22,12 +24,11 @@ public class MainModule implements IXposedHookLoadPackage {
             return;
         }
 
-        // الخطة الاحتياطية: استخراج المكتبات ونسخها إلى مجلد الكاش الداخلي للعبة لتجاوز قيود أندرويد 15
+        // الخطة الاحتياطية: نسخ المكتبات إلى مجلد الكاش الداخلي للعبة لتجاوز قيود أندرويد 15
         try {
             File cacheDir = new File(lpparam.appInfo.dataDir, "cache");
             if (!cacheDir.exists()) cacheDir.mkdirs();
 
-            // البحث عن مسار ملف APK الخاص بوحدتنا في ذاكرة النظام
             String moduleApkPath = findModuleApkPath();
             if (moduleApkPath != null) {
                 File outShadow = new File(cacheDir, "libshadowhook.so");
@@ -47,7 +48,7 @@ public class MainModule implements IXposedHookLoadPackage {
             Log.e(TAG, "Cache method failed: " + t.getMessage());
         }
 
-        // المحاولة القياسية في حال نجحت مباشرة
+        // المحاولة القياسية كخيار ثانٍ
         try {
             System.loadLibrary("shadowhook");
             System.loadLibrary("speedhack");
@@ -60,20 +61,16 @@ public class MainModule implements IXposedHookLoadPackage {
     }
 
     private String findModuleApkPath() {
-        try {
-            // قراءة خرائط الذاكرة للعثور على مسار APK وحدتنا المحقونة
-            java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.FileReader("/proc/self/maps"));
+        try (BufferedReader reader = new BufferedReader(new FileReader("/proc/self/maps"))) {
             String line;
             while ((line = reader.readLine()) != null) {
                 if (line.contains("com.example.module") && line.contains(".apk")) {
                     int idx = line.indexOf('/');
                     if (idx != -1) {
-                        reader.close();
                         return line.substring(idx).trim();
                     }
                 }
             }
-            reader.close();
         } catch (Throwable ignored) {}
         return null;
     }
@@ -84,11 +81,7 @@ public class MainModule implements IXposedHookLoadPackage {
             if (entry == null) return;
             try (InputStream in = zip.getInputStream(entry);
                  FileOutputStream out = new FileOutputStream(destFile)) {
-                byte[] buffer = new byte[4096];
-                int len;
-                while ((len = in.read(buffer)) != -1) {
-                    out.write(buffer, 0, len);
-                }
+                in.transferTo(out);
             }
             destFile.setReadable(true, false);
             destFile.setExecutable(true, false);
