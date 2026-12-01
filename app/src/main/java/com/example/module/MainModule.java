@@ -12,41 +12,55 @@ public class MainModule extends XposedModule {
 
     public static native void initNativeHooks();
 
-    // استدعاء لـ API 101 (في حال اعتبرها ShizuPosed وحدة 101)
+    // هذا البلوك يُنفذ تلقائياً بمجرد أن يقوم ShizuPosed بتحميل الكلاس في ذاكرة اللعبة!
+    static {
+        try {
+            System.loadLibrary("shadowhook");
+            System.loadLibrary("speedhack");
+            initNativeHooks();
+            isNativeLoaded = true;
+            Log.i(TAG, "SUCCESS (Static Init)! Speedhack 2.0x active in RAM!");
+        } catch (Throwable t) {
+            Log.e(TAG, "Static loadLibrary failed, will retry in constructor/methods: " + t.getMessage());
+        }
+    }
+
+    // دالة البناء الافتراضية التي يستدعيها محرك Xposed / ShizuPosed عند إنشاء الوحدة
+    public MainModule() {
+        super();
+        activateSpeedhack("Constructor");
+    }
+
     @Override
     public void onPackageLoaded(@NonNull XposedModuleInterface.PackageLoadedParam param) {
         super.onPackageLoaded(param);
         activateSpeedhack(param.getPackageName());
     }
 
-    // استدعاء لـ API 102 (الإصدار الحديث)
     @Override
     public void onPackageReady(@NonNull XposedModuleInterface.PackageReadyParam param) {
         super.onPackageReady(param);
         activateSpeedhack(param.getPackageName());
     }
 
-    private void activateSpeedhack(String packageName) {
+    private void activateSpeedhack(String source) {
         if (isNativeLoaded) return;
         try {
-            // في بيئة libxposed، يتم ربط مكتبات الوحدة تلقائياً بـ ClassLoader
             System.loadLibrary("shadowhook");
             System.loadLibrary("speedhack");
-
             initNativeHooks();
             isNativeLoaded = true;
-            log(Log.INFO, TAG, "SUCCESS! Speedhack 2.0x active in: " + packageName);
+            Log.i(TAG, "SUCCESS! Speedhack 2.0x active via: " + source);
         } catch (Throwable t) {
-            // محاولة بديلة عبر المسار المباشر إذا فشل التحميل الافتراضي
             try {
                 String dir = getModuleApplicationInfo().nativeLibraryDir;
                 System.load(dir + "/libshadowhook.so");
                 System.load(dir + "/libspeedhack.so");
                 initNativeHooks();
                 isNativeLoaded = true;
-                log(Log.INFO, TAG, "SUCCESS (Fallback)! Speedhack 2.0x active in: " + packageName);
+                Log.i(TAG, "SUCCESS (Fallback)! Speedhack 2.0x active via: " + source);
             } catch (Throwable t2) {
-                log(Log.ERROR, TAG, "CRITICAL: Failed to load native libs in " + packageName, t2);
+                Log.e(TAG, "CRITICAL: Failed to load native libs via " + source, t2);
             }
         }
     }
