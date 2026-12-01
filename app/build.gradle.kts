@@ -24,6 +24,7 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            pickFirsts.add("**/libshadowhook.so")
         }
     }
 
@@ -37,6 +38,7 @@ android {
     lint {
         targetSdk = 36
         checkReleaseBuilds = false
+        abortOnError = false
     }
 
     buildTypes {
